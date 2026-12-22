@@ -12,6 +12,7 @@ from uuid import uuid4
 import psutil
 from telegram import (
     BotCommand,
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -170,10 +171,6 @@ def get_or_create_key(email: str, name: str, owner: int) -> tuple[dict, bool]:
     return user, True
 
 
-def personal_email(tg_id: int) -> str:
-    return f"u-tg{tg_id}"
-
-
 def key_text(user: dict, new: bool) -> str:
     link = relay_link(user["uuid"], user["name"])
     if not link:
@@ -217,75 +214,77 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         await unauthorized(update)
         return
-    # Переход по кнопке из группы: t.me/<бот>?start=key (свой ключ) или start=k_<email> (ключ друга).
-    arg = context.args[0] if context.args else ""
-    if arg == "key":
-        await keys(update, context)
-        return
-    if arg.startswith("k_"):
-        user = next((u for u in load_keys() if u["email"] == arg[2:]), None)
-        if user:
-            await send_key(update, context, key_text(user, False))
-            return
     await update.message.reply_text(
         "🤖 <b>VPN Monitor</b>\n\n"
         f"{BTN_STATUS} — нагрузка и состояние VPN\n"
-        f"{BTN_KEYS} — ваш личный ключ\n"
-        "/newkey Имя — ключ для друга, /listkeys — все ключи, /revoke — отключить\n"
+        f"{BTN_KEYS} — новый ключ: бот спросит имя и пришлёт ключ сюда\n"
+        "/newkey Имя — то же одной командой, /listkeys — все ключи, /revoke — отключить\n"
         f"{BTN_REBOOT} — перезапуск Xray и Hysteria",
         parse_mode="HTML",
         reply_markup=MAIN_KEYBOARD,
     )
 
 
+# Ключ выдаём прямо в чат, а не в личку: у кого VPN не работает, тот и в Telegram зайти не может —
+# ключ ему пересылают другим способом (WhatsApp, СМС, почта).
 async def keys(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         await unauthorized(update)
         return
-    tg = update.effective_user
-    name = tg.first_name or tg.username or str(tg.id)
-    user, new = get_or_create_key(personal_email(tg.id), name, tg.id)
-    await send_key(update, context, key_text(user, new))
+    context.user_data["await_key_name"] = (update.effective_chat.id, time.time())
+    await update.message.reply_text(
+        "🔑 Для кого ключ? Напишите имя в ответ, например: <b>Маша телефон</b>\n"
+        "(если ключ с таким именем уже есть — пришлю его же)",
+        parse_mode="HTML",
+        reply_markup=ForceReply(selective=True, input_field_placeholder="Имя"),
+    )
 
 
-async def send_key(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str,
-                   email: str | None = None) -> None:
-    """Ключ — личная вещь: в группе отправляем его в личку, а не всем участникам."""
-    text += "\n\nНажмите на ключ, чтобы скопировать, и вставьте в Happ / v2RayTun / Hiddify."
-    if update.effective_chat.type == "private":
-        await update.message.reply_text(text, parse_mode="HTML", reply_markup=MAIN_KEYBOARD)
+async def key_name_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Следующее сообщение после «🔑 Ключи» от того же человека в том же чате — это имя."""
+    chat_id, asked = context.user_data.get("await_key_name", (None, 0))
+    # ждём имя 5 минут, иначе обычная переписка в группе стала бы ключами
+    if chat_id != update.effective_chat.id or time.time() - asked > 300:
         return
-    try:
-        await context.bot.send_message(update.effective_user.id, text, parse_mode="HTML")
-        await update.message.reply_text("🔑 Отправил ключ вам в личные сообщения.")
-    except Exception as e:
-        # Обычно «Forbidden: bot can't initiate conversation» — человек ещё не открывал личку с ботом.
-        print(f"send_key dm failed: user_id={update.effective_user.id}: {e}", flush=True)
-        payload = f"k_{email}" if email else "key"
-        url = f"https://t.me/{context.bot.username}?start={payload}"
-        await update.message.reply_text(
-            "🔑 Telegram не даёт боту написать первым. Нажмите кнопку — откроется личный чат, "
-            "нажмите «Запустить», и ключ придёт сразу.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Получить ключ в личке", url=url)]]),
-        )
+    if not is_authorized(update):
+        return
+    context.user_data.pop("await_key_name", None)
+    await issue_key(update, update.message.text)
+
+
+async def issue_key(update: Update, raw_name: str) -> None:
+    name = " ".join(raw_name.split())[:40]
+    if not name:
+        await update.message.reply_text("Имя пустое. Нажмите «🔑 Ключи» ещё раз.", reply_markup=MAIN_KEYBOARD)
+        return
+    users = load_keys()
+    user = next((u for u in users if u["name"].casefold() == name.casefold()), None)
+    new = False
+    if user is None:
+        existing = {u["email"] for u in users}
+        email = base = f"u-{slugify(name)}"
+        n = 2
+        while email in existing:
+            email, n = f"{base}-{n}", n + 1
+        user, new = get_or_create_key(email, name, update.effective_user.id)
+    await update.message.reply_text(
+        key_text(user, new)
+        + "\n\nСкопируйте ключ (нажмите на него) и перешлите человеку любым способом. "
+          "Вставить в Happ / v2RayTun / Hiddify: «+» → «Импорт из буфера».",
+        parse_mode="HTML",
+        reply_markup=MAIN_KEYBOARD,
+    )
 
 
 async def newkey(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/newkey Имя — отдельный ключ для друга (у кого нет доступа к боту)."""
+    """/newkey Имя — ключ сразу, без вопроса."""
     if not is_authorized(update):
         await unauthorized(update)
         return
-    name = " ".join(context.args).strip()[:40]
-    if not name:
-        await update.message.reply_text("Использование: /newkey Имя\nНапример: /newkey Маша телефон")
+    if not context.args:
+        await keys(update, context)
         return
-    email = f"u-{slugify(name)}"
-    existing = {u["email"] for u in load_keys()}
-    base, n = email, 2
-    while email in existing:
-        email, n = f"{base}-{n}", n + 1
-    user, new = get_or_create_key(email, name, update.effective_user.id)
-    await send_key(update, context, key_text(user, new), email=user["email"])
+    await issue_key(update, " ".join(context.args))
 
 
 async def listkeys(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -372,8 +371,8 @@ async def post_init(app: Application) -> None:
     await app.bot.set_my_commands([
         BotCommand("start", "показать кнопки"),
         BotCommand("status", "состояние сервера и VPN"),
-        BotCommand("keys", "мой личный ключ"),
-        BotCommand("newkey", "ключ для друга: /newkey Имя"),
+        BotCommand("keys", "новый ключ (спросит имя)"),
+        BotCommand("newkey", "ключ сразу: /newkey Имя"),
         BotCommand("listkeys", "все личные ключи"),
         BotCommand("revoke", "отключить ключ"),
         BotCommand("reboot", "перезапуск VPN"),
@@ -393,6 +392,8 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.Text([BTN_KEYS]), keys))
     app.add_handler(MessageHandler(filters.Text([BTN_REBOOT]), reboot))
     app.add_handler(CallbackQueryHandler(reboot_answer, pattern=r"^reboot:"))
+    # последним: ответ с именем после «🔑 Ключи»
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, key_name_reply))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
