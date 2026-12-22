@@ -217,6 +217,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         await unauthorized(update)
         return
+    # Переход по кнопке из группы: t.me/<бот>?start=key (свой ключ) или start=k_<email> (ключ друга).
+    arg = context.args[0] if context.args else ""
+    if arg == "key":
+        await keys(update, context)
+        return
+    if arg.startswith("k_"):
+        user = next((u for u in load_keys() if u["email"] == arg[2:]), None)
+        if user:
+            await send_key(update, context, key_text(user, False))
+            return
     await update.message.reply_text(
         "🤖 <b>VPN Monitor</b>\n\n"
         f"{BTN_STATUS} — нагрузка и состояние VPN\n"
@@ -238,7 +248,8 @@ async def keys(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_key(update, context, key_text(user, new))
 
 
-async def send_key(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+async def send_key(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str,
+                   email: str | None = None) -> None:
     """Ключ — личная вещь: в группе отправляем его в личку, а не всем участникам."""
     text += "\n\nНажмите на ключ, чтобы скопировать, и вставьте в Happ / v2RayTun / Hiddify."
     if update.effective_chat.type == "private":
@@ -247,9 +258,15 @@ async def send_key(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str
     try:
         await context.bot.send_message(update.effective_user.id, text, parse_mode="HTML")
         await update.message.reply_text("🔑 Отправил ключ вам в личные сообщения.")
-    except Exception:
+    except Exception as e:
+        # Обычно «Forbidden: bot can't initiate conversation» — человек ещё не открывал личку с ботом.
+        print(f"send_key dm failed: user_id={update.effective_user.id}: {e}", flush=True)
+        payload = f"k_{email}" if email else "key"
+        url = f"https://t.me/{context.bot.username}?start={payload}"
         await update.message.reply_text(
-            "🔑 Не могу написать вам в личку: откройте бота и нажмите /start, затем повторите."
+            "🔑 Telegram не даёт боту написать первым. Нажмите кнопку — откроется личный чат, "
+            "нажмите «Запустить», и ключ придёт сразу.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Получить ключ в личке", url=url)]]),
         )
 
 
@@ -268,7 +285,7 @@ async def newkey(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     while email in existing:
         email, n = f"{base}-{n}", n + 1
     user, new = get_or_create_key(email, name, update.effective_user.id)
-    await send_key(update, context, key_text(user, new))
+    await send_key(update, context, key_text(user, new), email=user["email"])
 
 
 async def listkeys(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
