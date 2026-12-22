@@ -1,0 +1,95 @@
+#!/bin/bash
+# vpn-diag — сводка для диагностики VPN (Xray + Hysteria).
+#   vpn-diag [часы]   — отчёт за последние N часов (по умолчанию 1) в stdout
+#   vpn-diag bundle   — архив с отчётом за 24 ч и сырыми логами в /var/log/vpn-diag/
+# Каждый час таймер vpn-diag.timer пишет отчёт в /var/log/vpn-diag/hourly/.
+
+set -u
+OUT=/var/log/vpn-diag
+XLOG=/var/log/xray/access.log
+XERR=/var/log/xray/error.log
+
+report() {
+  local H="${1:-1}" SINCE="-${1:-1} hours"
+  echo "##### VPN diag $(date '+%F %T %Z') — за последние ${H} ч"
+  echo
+  echo "== Сервисы"
+  for s in xray hysteria-server hysteria-obfs nginx vpn-bot; do
+    printf '%-16s %-9s с %s, перезапусков: %s\n' "$s" "$(systemctl is-active $s)" \
+      "$(systemctl show $s -p ActiveEnterTimestamp --value)" "$(systemctl show $s -p NRestarts --value)"
+  done
+  echo
+  echo "== Порты (ожидаются tcp 443/8443 xray, udp 443/8443 hysteria)"
+  ss -tulpnH | awk '$5 ~ /:(443|8443)$/ {print $1, $5, $7}' | sort -u
+  echo
+  echo "== Нагрузка"; uptime; free -m | sed -n 2p; df -h / | tail -1
+  echo
+  echo "== Xray: подключения по пользователям (email) и входам"
+  if [ -s "$XLOG" ]; then
+    local since_ts; since_ts=$(date -d "$SINCE" '+%Y/%m/%d %H:%M:%S')
+    awk -v t="$since_ts" '($1" "$2) >= t' "$XLOG" > /tmp/vpn-diag.$$
+    printf '%8s  %s\n' "соедин." "пользователь"
+    grep ' accepted ' /tmp/vpn-diag.$$ | sed -nE 's/.*email: ([^ ]+).*$/\1/p' \
+      | sort | uniq -c | sort -rn | awk '{printf "%8s  %s\n",$1,$2}' | head -30
+    echo
+    echo "-- Xray: клиентские IP по пользователям (топ)"
+    grep ' accepted ' /tmp/vpn-diag.$$ | sed -nE 's/.* from (tcp:|udp:)?\[?([0-9a-f.:]+[0-9a-f])\]?:[0-9]+ accepted.*email: (.*)$/\3 \2/p' \
+      | sort | uniq -c | sort -rn | head -20
+    echo
+    echo "-- Xray: отклонённые (rejected) по причинам"
+    grep -E ' rejected ' /tmp/vpn-diag.$$ | sed -E 's/^[^ ]+ [^ ]+ //; s/from [^ ]+ //; s/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(:[0-9]+)?/IP/g' \
+      | cut -c1-120 | sort | uniq -c | sort -rn | head -10
+    rm -f /tmp/vpn-diag.$$
+  else
+    echo "(access.log пуст)"
+  fi
+  echo
+  echo "== Xray: ошибки (без шума сканеров TLS)"
+  journalctl -u xray _COMM=xray --since "$SINCE" -q --no-pager -o cat | grep -iE 'error|fail|warning' \
+    | grep -vE 'TLS handshake error|Listening on non-443' | sed -E 's/^[0-9/]+ [0-9:.]+ //; s/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+/IP:PORT/g' \
+    | cut -c1-160 | sort | uniq -c | sort -rn | head -10
+  [ -s "$XERR" ] && { echo "-- error.log:"; tail -n 2000 "$XERR" | sed -E 's/^[0-9/]+ [0-9:.]+ //; s/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+/IP:PORT/g' | cut -c1-160 | sort | uniq -c | sort -rn | head -8; }
+  echo "   (TLS-шум от сканеров: $(journalctl -u xray --since "$SINCE" -q --no-pager | grep -c 'TLS handshake error'))"
+  echo
+  for h in hysteria-server hysteria-obfs; do
+    echo "== $h: клиенты"
+    journalctl -u $h --since "$SINCE" -q --no-pager > /tmp/vpn-diag-h.$$
+    local c t
+    c=$(grep -c 'client connected' /tmp/vpn-diag-h.$$); t=$(grep -c 'no recent network activity' /tmp/vpn-diag-h.$$)
+    echo "подключений: $c; из них оборвались без трафика (таймаут): $t"
+    echo "-- по IP: подключений / таймаутов"
+    awk '/client connected/ {match($0,/"addr": "[0-9.]+/); ip=substr($0,RSTART+9,RLENGTH-9); c[ip]++}
+         /no recent network activity/ {match($0,/"addr": "[0-9.]+/); ip=substr($0,RSTART+9,RLENGTH-9); t[ip]++}
+         END {for (i in c) printf "%6d / %-6d %s\n", c[i], t[i], i}' /tmp/vpn-diag-h.$$ | sort -rn | head -15
+    echo "-- ошибки исходящих соединений (куда не достучались)"
+    grep -oE '"error": "[^"]{0,70}' /tmp/vpn-diag-h.$$ | grep -v 'no recent network activity' \
+      | sed -E 's/"error": "//; s/:[0-9]+->/->/; s/2\.26\.71\.148:[0-9]+/SERVER/' | sort | uniq -c | sort -rn | head -10
+    rm -f /tmp/vpn-diag-h.$$
+    echo
+  done
+  echo "== Подсказка"
+  echo "* много 'таймаутов без трафика' у Hysteria с одного IP — UDP/QUIC режет провайдер клиента: дать ему VLESS REALITY / ключ через Россию"
+  echo "* 'dial tcp ... i/o timeout' к 95.142.x, 87.240.x, 93.186.x и т.п. — российские сайты блокируют зарубежный IP: нужен split-tunnel (RU напрямую)"
+}
+
+case "${1:-1}" in
+  bundle)
+    mkdir -p "$OUT"
+    d=$(mktemp -d); n="vpn-diag-$(date +%Y%m%d-%H%M)"
+    report 24 > "$d/report-24h.txt" 2>&1
+    journalctl -u xray -u hysteria-server -u hysteria-obfs -u vpn-bot --since '-24 hours' -q --no-pager \
+      | grep -v 'TLS handshake error' > "$d/journal-24h.log"
+    tail -n 200000 "$XLOG" > "$d/xray-access.log" 2>/dev/null
+    tail -n 20000 "$XERR" > "$d/xray-error.log" 2>/dev/null
+    ss -tunapH > "$d/sockets.txt"
+    tar -czf "$OUT/$n.tar.gz" -C "$d" . && rm -rf "$d"
+    ls -t "$OUT"/vpn-diag-*.tar.gz 2>/dev/null | tail -n +8 | xargs -r rm -f
+    echo "$OUT/$n.tar.gz"
+    ;;
+  hourly)
+    mkdir -p "$OUT/hourly"
+    report 1 > "$OUT/hourly/$(date +%Y%m%d-%H).txt" 2>&1
+    find "$OUT/hourly" -name '*.txt' -mtime +14 -delete
+    ;;
+  *) report "$1" ;;
+esac
